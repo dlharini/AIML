@@ -1,0 +1,306 @@
+import yfinance as yf
+import pandas as pd
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.preprocessing import StandardScaler
+import matplotlib.pyplot as plt
+import warnings
+warnings.filterwarnings('ignore')
+
+class StockPredictionModel:
+    def __init__(self, symbol, period='2y'):
+        """
+        Initialize the stock prediction model
+        
+        Args:
+            symbol (str): Stock symbol (e.g., 'AAPL', 'GOOGL')
+            period (str): Data period ('1y', '2y', '5y', etc.)
+        """
+        self.symbol = symbol
+        self.period = period
+        self.model = None
+        self.scaler = StandardScaler()
+        self.feature_columns = []
+        
+    def fetch_data(self):
+        """Fetch stock data from Yahoo Finance"""
+        print(f"Fetching data for {self.symbol}...")
+        stock = yf.Ticker(self.symbol)
+        self.data = stock.history(period=self.period)
+        print(f"Data fetched: {len(self.data)} records")
+        return self.data
+    
+    def calculate_technical_indicators(self):
+        """Calculate various technical indicators"""
+        df = self.data.copy()
+        
+        # Moving Averages
+        df['MA_5'] = df['Close'].rolling(window=5).mean()
+        df['MA_10'] = df['Close'].rolling(window=10).mean()
+        df['MA_20'] = df['Close'].rolling(window=20).mean()
+        df['MA_50'] = df['Close'].rolling(window=50).mean()
+        
+        # Exponential Moving Averages
+        df['EMA_12'] = df['Close'].ewm(span=12).mean()
+        df['EMA_26'] = df['Close'].ewm(span=26).mean()
+        
+        # MACD
+        df['MACD'] = df['EMA_12'] - df['EMA_26']
+        df['MACD_signal'] = df['MACD'].ewm(span=9).mean()
+        
+        # RSI (Relative Strength Index)
+        delta = df['Close'].diff()
+        gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+        rs = gain / loss
+        df['RSI'] = 100 - (100 / (1 + rs))
+        
+        # Bollinger Bands
+        df['BB_middle'] = df['Close'].rolling(window=20).mean()
+        bb_std = df['Close'].rolling(window=20).std()
+        df['BB_upper'] = df['BB_middle'] + (bb_std * 2)
+        df['BB_lower'] = df['BB_middle'] - (bb_std * 2)
+        df['BB_width'] = df['BB_upper'] - df['BB_lower']
+        df['BB_position'] = (df['Close'] - df['BB_lower']) / df['BB_width']
+        
+        # Volume indicators
+        df['Volume_MA'] = df['Volume'].rolling(window=20).mean()
+        df['Volume_ratio'] = df['Volume'] / df['Volume_MA']
+        
+        # Price features
+        df['Price_change'] = df['Close'].pct_change()
+        df['High_Low_ratio'] = df['High'] / df['Low']
+        df['Open_Close_ratio'] = df['Open'] / df['Close']
+        
+        # Volatility
+        df['Volatility'] = df['Close'].rolling(window=10).std()
+        
+        # Support and Resistance levels (simplified)
+        df['Support'] = df['Low'].rolling(window=20).min()
+        df['Resistance'] = df['High'].rolling(window=20).max()
+        df['Support_distance'] = (df['Close'] - df['Support']) / df['Close']
+        df['Resistance_distance'] = (df['Resistance'] - df['Close']) / df['Close']
+        
+        self.data_with_indicators = df
+        return df
+    
+    def prepare_features(self, target_days=1):
+        """
+        Prepare features for machine learning model
+        
+        Args:
+            target_days (int): Number of days ahead to predict
+        """
+        df = self.data_with_indicators.copy()
+        
+        # Define feature columns
+        self.feature_columns = [
+            'MA_5', 'MA_10', 'MA_20', 'MA_50',
+            'EMA_12', 'EMA_26', 'MACD', 'MACD_signal',
+            'RSI', 'BB_width', 'BB_position',
+            'Volume_ratio', 'Price_change', 'High_Low_ratio',
+            'Open_Close_ratio', 'Volatility',
+            'Support_distance', 'Resistance_distance'
+        ]
+        
+        # Create target variable (future price)
+        df['Target'] = df['Close'].shift(-target_days)
+        df['Target_change'] = (df['Target'] - df['Close']) / df['Close']
+        
+        # Remove rows with NaN values
+        df = df.dropna()
+        
+        # Prepare features and target
+        X = df[self.feature_columns]
+        y = df['Target']
+        
+        return X, y, df
+    
+    def train_model(self, test_size=0.2):
+        """Train the machine learning model"""
+        print("Calculating technical indicators...")
+        self.calculate_technical_indicators()
+        
+        print("Preparing features...")
+        X, y, self.processed_data = self.prepare_features()
+        
+        # Split data chronologically (important for time series)
+        split_index = int(len(X) * (1 - test_size))
+        X_train, X_test = X[:split_index], X[split_index:]
+        y_train, y_test = y[:split_index], y[split_index:]
+        
+        # Scale features
+        X_train_scaled = self.scaler.fit_transform(X_train)
+        X_test_scaled = self.scaler.transform(X_test)
+        
+        # Train Random Forest model
+        print("Training model...")
+        self.model = RandomForestRegressor(
+            n_estimators=100,
+            max_depth=10,
+            random_state=42,
+            n_jobs=-1
+        )
+        
+        self.model.fit(X_train_scaled, y_train)
+        
+        # Make predictions
+        y_pred = self.model.predict(X_test_scaled)
+        
+        # Calculate metrics
+        mse = mean_squared_error(y_test, y_pred)
+        mae = mean_absolute_error(y_test, y_pred)
+        r2 = r2_score(y_test, y_pred)
+        
+        # Store results
+        self.X_train, self.X_test = X_train, X_test
+        self.y_train, self.y_test = y_train, y_test
+        self.y_pred = y_pred
+        self.metrics = {'MSE': mse, 'MAE': mae, 'R2': r2}
+        
+        return self.metrics
+    
+    def get_feature_importance(self):
+        """Get feature importance from the trained model"""
+        if self.model is None:
+            raise ValueError("Model not trained yet!")
+        
+        importance_df = pd.DataFrame({
+            'Feature': self.feature_columns,
+            'Importance': self.model.feature_importances_
+        }).sort_values('Importance', ascending=False)
+        
+        return importance_df
+    
+    def predict_next_day(self):
+        """Predict the next day's stock price"""
+        if self.model is None:
+            raise ValueError("Model not trained yet!")
+        
+        # Get the latest data point
+        latest_data = self.processed_data[self.feature_columns].iloc[-1:].values
+        latest_data_scaled = self.scaler.transform(latest_data)
+        
+        # Make prediction
+        prediction = self.model.predict(latest_data_scaled)[0]
+        current_price = self.processed_data['Close'].iloc[-1]
+        predicted_change = (prediction - current_price) / current_price * 100
+        
+        return {
+            'current_price': current_price,
+            'predicted_price': prediction,
+            'predicted_change_pct': predicted_change
+        }
+    
+    def plot_results(self):
+        """Plot actual vs predicted prices"""
+        plt.figure(figsize=(15, 10))
+        
+        # Plot 1: Actual vs Predicted
+        plt.subplot(2, 2, 1)
+        plt.scatter(self.y_test, self.y_pred, alpha=0.6)
+        plt.plot([self.y_test.min(), self.y_test.max()], 
+                 [self.y_test.min(), self.y_test.max()], 'r--', lw=2)
+        plt.xlabel('Actual Price')
+        plt.ylabel('Predicted Price')
+        plt.title(f'Actual vs Predicted Prices - {self.symbol}')
+        
+        # Plot 2: Time series of predictions
+        plt.subplot(2, 2, 2)
+        test_dates = self.processed_data.index[-len(self.y_test):]
+        plt.plot(test_dates, self.y_test.values, label='Actual', linewidth=2)
+        plt.plot(test_dates, self.y_pred, label='Predicted', linewidth=2)
+        plt.xlabel('Date')
+        plt.ylabel('Price')
+        plt.title('Time Series: Actual vs Predicted')
+        plt.legend()
+        plt.xticks(rotation=45)
+        
+        # Plot 3: Feature Importance
+        plt.subplot(2, 2, 3)
+        importance_df = self.get_feature_importance().head(10)
+        plt.barh(range(len(importance_df)), importance_df['Importance'])
+        plt.yticks(range(len(importance_df)), importance_df['Feature'])
+        plt.xlabel('Importance')
+        plt.title('Top 10 Feature Importance')
+        
+        # Plot 4: Residuals
+        plt.subplot(2, 2, 4)
+        residuals = self.y_test - self.y_pred
+        plt.scatter(self.y_pred, residuals, alpha=0.6)
+        plt.axhline(y=0, color='r', linestyle='--')
+        plt.xlabel('Predicted Price')
+        plt.ylabel('Residuals')
+        plt.title('Residual Plot')
+        
+        plt.tight_layout()
+        plt.show()
+
+# Example usage and demonstration
+if __name__ == "__main__":
+    # Initialize and run the model
+    symbol = "AAPL"  # Apple stock
+    print(f"=== Stock Prediction Model for {symbol} ===\n")
+    
+    # Create model instance
+    model = StockPredictionModel(symbol, period='2y')
+    
+    # Fetch data
+    data = model.fetch_data()
+    print(f"\nLatest stock data:")
+    print(data.tail())
+    
+    # Train model
+    print(f"\n=== Training Model ===")
+    metrics = model.train_model()
+    
+    print(f"\n=== Model Performance Metrics ===")
+    print(f"Mean Squared Error: ${metrics['MSE']:.2f}")
+    print(f"Mean Absolute Error: ${metrics['MAE']:.2f}")
+    print(f"R² Score: {metrics['R2']:.4f}")
+    
+    # Feature importance
+    print(f"\n=== Top 10 Most Important Features ===")
+    importance_df = model.get_feature_importance()
+    print(importance_df.head(10))
+    
+    # Next day prediction
+    print(f"\n=== Next Day Prediction ===")
+    prediction = model.predict_next_day()
+    print(f"Current Price: ${prediction['current_price']:.2f}")
+    print(f"Predicted Price: ${prediction['predicted_price']:.2f}")
+    print(f"Predicted Change: {prediction['predicted_change_pct']:.2f}%")
+    
+    # Trading recommendation
+    if prediction['predicted_change_pct'] > 2:
+        recommendation = "STRONG BUY"
+    elif prediction['predicted_change_pct'] > 0.5:
+        recommendation = "BUY"
+    elif prediction['predicted_change_pct'] > -0.5:
+        recommendation = "HOLD"
+    elif prediction['predicted_change_pct'] > -2:
+        recommendation = "SELL"
+    else:
+        recommendation = "STRONG SELL"
+    
+    print(f"Trading Recommendation: {recommendation}")
+    
+    # Risk assessment
+    volatility = model.processed_data['Volatility'].iloc[-1]
+    print(f"Current Volatility: {volatility:.2f}")
+    
+    risk_level = "High" if volatility > 5 else "Medium" if volatility > 2 else "Low"
+    print(f"Risk Level: {risk_level}")
+    
+    # Plot results (uncomment if running in environment with display)
+    # model.plot_results()
+    
+    print(f"\n=== Model Summary ===")
+    print(f"Symbol: {symbol}")
+    print(f"Training Period: {model.period}")
+    print(f"Features Used: {len(model.feature_columns)}")
+    print(f"Training Samples: {len(model.X_train)}")
+    print(f"Test Samples: {len(model.X_test)}")
+    print(f"Model Accuracy (R²): {metrics['R2']:.4f}")
